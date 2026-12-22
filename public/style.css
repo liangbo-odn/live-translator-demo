@@ -155,8 +155,10 @@ h2 {
   word-break: break-word;
 }
 .line-src { color: #b9c0d0; }
+.line-src.draft { color: #8f98ab; font-style: italic; }
 .line-dst { color: #ffffff; }
 .line-dst.pending { color: #cfd6e6; }
+.line-dst.draft { color: #cfd6e6; font-style: italic; }
 .caret {
   display: inline-block;
   width: 7px;
@@ -204,3 +206,11 @@ h2 {
   white-space: pre-wrap;
   word-break: break-all;
 }
+
+/* cost meter: second stats row, separated visually from latency metrics */
+.stats-cost {
+  margin-top: -6px;
+  border-top: 1px dashed var(--line);
+  border-radius: 0 0 10px 10px;
+}
+.stats-cost b { color: var(--accent); }

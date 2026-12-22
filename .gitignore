@@ -9,3 +9,6 @@ npm-debug.log*
 *.pcm
 *.wav
 bg-tasks/
+__pycache__/
+*.pyc
+.venv/

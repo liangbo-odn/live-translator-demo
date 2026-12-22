@@ -9,9 +9,22 @@
 
 const $ = (id) => document.getElementById(id);
 
+// Pricing (CNY per 1M tokens, Bailian Beijing, verified from the official price page).
+// The local engine only pays for MT text; the qwen engine pays for audio in/out.
+const PRICE = {
+  audioIn: 40,   // livetranslate audio input
+  textIn: 100,   // livetranslate text input
+  textOut: 100,  // livetranslate text output
+  audioOut: 160, // livetranslate audio output
+  mtLiteIn: 0.6, // qwen-mt-lite text input
+  mtLiteOut: 1.6, // qwen-mt-lite text output
+  asrAudioSec: 0, // local Whisper is free
+};
+
 const state = {
   ws: null,
   running: false,
+  engine: 'qwen',
   model: 'qwen3.8-livetranslate-flash-realtime',
   t0: 0,
   firstAsr: null,
@@ -27,9 +40,67 @@ const state = {
   downBytes: 0,
   speak: true,
   durTimer: null,
+  stopping: false,
+  // cost meter
+  cost: { audioIn: 0, textIn: 0, textOut: 0, audioOut: 0, segs: 0, total: 0, audioSec: 0 },
 };
 
-// ---------- metrics ----------
+// ---------- cost meter ----------
+// qwen engine: usage deltas already arrive cumulative per response, so we add
+// each response's own usage. livetranslate re-bills history audio every turn,
+// which is exactly what the amplification ratio surfaces.
+function addUsage(usage) {
+  if (!usage) return;
+  const aIn = usage.input_tokens_details?.audio_tokens ?? 0;
+  const aOut = usage.output_tokens_details?.audio_tokens ?? 0;
+  const tIn = (usage.input_tokens ?? 0) - aIn;
+  const tOut = (usage.output_tokens ?? 0) - aOut;
+  state.cost.audioIn += aIn;
+  state.cost.audioOut += aOut;
+  state.cost.textIn += Math.max(0, tIn);
+  state.cost.textOut += Math.max(0, tOut);
+  state.cost.segs += 1;
+  renderCost();
+}
+
+function addLocalUsage(local, usage) {
+  // local engine: no audio billing, only MT text tokens (per-response, not cumulative)
+  state.cost.textIn += usage?.input_tokens ?? 0;
+  state.cost.textOut += usage?.output_tokens ?? 0;
+  state.cost.segs += 1;
+  state.cost.audioSec += (local?.asrSec ?? 0);
+  renderCost();
+}
+
+function renderCost() {
+  const c = state.cost;
+  let cost;
+  if (state.engine === 'local') {
+    cost = (c.textIn * PRICE.mtLiteIn + c.textOut * PRICE.mtLiteOut) / 1e6;
+  } else {
+    cost = (c.audioIn * PRICE.audioIn + c.textIn * PRICE.textIn
+      + c.textOut * PRICE.textOut + c.audioOut * PRICE.audioOut) / 1e6;
+  }
+  c.total = cost;
+  $('cAudio').textContent = c.audioIn.toLocaleString();
+  $('cText').textContent = (c.textIn + c.textOut).toLocaleString();
+  $('cCost').textContent = '¥' + cost.toFixed(4);
+  $('cTotal').textContent = '¥' + cost.toFixed(4);
+  $('cSeg').textContent = String(c.segs);
+  // amplification: billed audio tokens vs the true audio duration (7.32 tok/s baseline)
+  if (state.engine === 'qwen' && c.audioIn > 0) {
+    const elapsed = Math.max(0.1, (now() - state.t0) / 1000);
+    const trueTok = elapsed * 7.32;
+    $('cAmp').textContent = (c.audioIn / trueTok).toFixed(2) + '×';
+  } else {
+    $('cAmp').textContent = state.engine === 'local' ? '1.00×' : '—';
+  }
+}
+
+function resetCost() {
+  state.cost = { audioIn: 0, textIn: 0, textOut: 0, audioOut: 0, segs: 0, total: 0, audioSec: 0 };
+  renderCost();
+}
 const now = () => performance.now();
 function fmtMs(ms) {
   if (ms == null) return '—';
@@ -101,6 +172,25 @@ function setOrAppendSegment(id, value) {
   }
 }
 
+// Rolling draft from the local engine: REPLACE the row text in place.
+// The draft is re-decoded when the sentence grows, so a stale draft must never
+// be appended to (that would produce "Hello Hello everyone").
+function replaceSegmentText(id, text, opts = {}) {
+  const seg = ensureSegment(id);
+  seg.text = text;
+  seg.txtEl.textContent = text;
+  $('dstLog').scrollTop = $('dstLog').scrollHeight;
+  if (opts.draft) {
+    if (!seg.el.classList.contains('draft')) seg.el.classList.add('draft');
+  } else {
+    seg.el.classList.remove('draft');
+  }
+  if (state.firstText == null && text.trim()) {
+    state.firstText = now() - state.t0;
+    setMetric('mText', fmtMs(state.firstText));
+  }
+}
+
 function appendSegment(id, delta) {
   const seg = ensureSegment(id);
   seg.text += delta;
@@ -118,6 +208,7 @@ function finalizeSegment(id) {
   if (!seg) return;
   seg.final = true;
   seg.el.classList.remove('pending');
+  seg.el.classList.remove('draft');
   const caret = seg.el.querySelector('.caret');
   if (caret) caret.remove();
   state.segments.delete(id);
@@ -131,7 +222,6 @@ function buildSession() {
 
   // translation + output_modalities must go together (verified behaviour).
   const outputModalities = wantAudio ? ['text', 'audio'] : ['text'];
-
   if (state.model.startsWith('qwen3.5')) {
     return {
       modalities: outputModalities,
@@ -251,6 +341,7 @@ function setBadge(id, text, kind) {
 async function start() {
   if (state.running) return;
   state.running = true;
+  state.engine = $('engine').value;
   state.model = $('model').value;
   state.speak = $('speak').checked;
   state.segments.clear();
@@ -263,17 +354,28 @@ async function start() {
   $('dstLog').innerHTML = '';
   $('rawLog').textContent = '';
   ['mAsr', 'mText', 'mAudio', 'mUp', 'mDown'].forEach((id) => setMetric(id, '—'));
+  resetCost();
 
   $('startBtn').disabled = true;
   $('stopBtn').disabled = false;
-  setBadge('connBadge', '连接中…', 'wait');
+  state.stopping = false;
+  setBadge('connBadge', state.engine === 'local' ? '引擎启动中…' : '连接中…', 'wait');
 
   if (state.speak) {
     try { await initPlayback(); } catch (e) { console.error(e); }
   }
 
   const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
-  const url = `${proto}//${location.host}/ws?model=${encodeURIComponent(state.model)}`;
+  const q = new URLSearchParams({
+    engine: state.engine,
+    model: state.model,
+    target: $('target').value,
+    silence: $('silence').value || '600',
+    speak: state.speak ? '1' : '0',
+    draft: $('draft').checked ? '1' : '0',
+    src: $('srcLang').value || '',
+  });
+  const url = `${proto}//${location.host}/ws?${q.toString()}`;
   const ws = new WebSocket(url);
   ws.binaryType = 'arraybuffer';
   state.ws = ws;
@@ -287,9 +389,11 @@ async function start() {
   ws.onopen = async () => {
     state.t0 = now();
     setBadge('connBadge', '已连接', 'ok');
-    const session = buildSession();
-    ws.send(JSON.stringify({ type: 'session.update', session }));
-    logRaw('->', { type: 'session.update', session });
+    if (state.engine === 'qwen') {
+      const session = buildSession();
+      ws.send(JSON.stringify({ type: 'session.update', session }));
+      logRaw('->', { type: 'session.update', session });
+    }
     try {
       await startCapture();
     } catch (e) {
@@ -308,7 +412,12 @@ async function start() {
     handleEvent(msg);
   };
 
-  ws.onclose = () => stopAll('连接已关闭');
+  ws.onclose = () => {
+    // A user-initiated stop already set its own badge; don't overwrite it with
+    // the generic "connection closed" message.
+    if (state.stopping) { stopAll('已停止'); return; }
+    stopAll('连接已关闭');
+  };
   ws.onerror = () => setBadge('connBadge', '连接错误', 'err');
 }
 
@@ -322,7 +431,12 @@ function handleEvent(msg) {
       break;
 
     case 'session.updated':
-      setBadge('connBadge', '翻译中', 'ok');
+      setBadge('connBadge', state.engine === 'local' ? '本地引擎就绪' : '翻译中', 'ok');
+      break;
+
+    case 'session.finished':
+      // local engine's summary; useful for comparing engine cost per session
+      logRaw('<-', { type: 'summary', summary: msg.summary });
       break;
 
     case 'conversation.item.input_audio_transcription.delta': {
@@ -336,7 +450,9 @@ function handleEvent(msg) {
       break;
     }
     case 'conversation.item.input_audio_transcription.completed': {
-      if (state.curSrcEl && msg.transcript) state.curSrcEl.textContent = msg.transcript;
+      if (!state.curSrcEl) state.curSrcEl = newSourceEl();
+      if (msg.transcript) state.curSrcEl.textContent = msg.transcript;
+      state.curSrcEl.classList.remove('draft');
       state.curSrcEl = null;
       break;
     }
@@ -353,6 +469,26 @@ function handleEvent(msg) {
     case 'response.text.delta':
       appendSegment(msg.response_id || state.lastResponseId, msg.delta || '');
       break;
+
+    // Local engine rolling draft: whole-sentence replacement, not a delta.
+    case 'response.text.replace':
+      replaceSegmentText(msg.response_id || state.lastResponseId, msg.text || '', { draft: !!msg.draft });
+      break;
+
+    // Local engine draft transcript: replaces the in-progress source line.
+    case 'conversation.item.input_audio_transcription.draft': {
+      if (state.firstAsr == null) {
+        state.firstAsr = now() - state.t0;
+        setMetric('mAsr', fmtMs(state.firstAsr));
+      }
+      if (!state.curSrcEl) {
+        state.curSrcEl = newSourceEl();
+        state.curSrcEl.classList.add('draft');
+      }
+      state.curSrcEl.textContent = msg.text || '';
+      $('srcLog').scrollTop = $('srcLog').scrollHeight;
+      break;
+    }
 
     case 'response.text.text':
       setOrAppendSegment(msg.response_id || state.lastResponseId, msg.stash ?? msg.text ?? '');
@@ -400,6 +536,8 @@ function handleEvent(msg) {
       }
       finalizeSegment(id);
       state.lastResponseId = null;
+      if (state.engine === 'local') addLocalUsage(msg.local, msg.response?.usage);
+      else addUsage(msg.response?.usage);
       break;
     }
 
@@ -418,6 +556,7 @@ async function stop() {
   // Sending audio after the server considers the segment closed produces
   // "audio is not allowed after SegmentEnd", so no commit here either —
   // `session.finish` alone flushes the tail (verified against the gateway).
+  state.stopping = true;
   state.running = false;
   stopCapture();
   if (ws && ws.readyState === WebSocket.OPEN) {
@@ -450,6 +589,19 @@ function stopAll(reason) {
 }
 
 window.__diag = state;
+
+// Engine switch: model only applies to the qwen engine, so hide it for local.
+function syncEngineUi() {
+  const local = $('engine').value === 'local';
+  $('modelWrap').style.display = local ? 'none' : '';
+  $('speakNote').style.display = local ? '' : 'none';
+  // Rolling drafts only exist in the local engine; hide the toggle for qwen.
+  $('draftWrap').style.display = local ? '' : 'none';
+  $('draftNote').style.display = local && $('draft').checked ? '' : 'none';
+}
+$('engine').addEventListener('change', syncEngineUi);
+$('draft').addEventListener('change', syncEngineUi);
+syncEngineUi();
 
 $('startBtn').addEventListener('click', start);
 $('stopBtn').addEventListener('click', stop);
